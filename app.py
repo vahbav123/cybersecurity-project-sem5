@@ -1,9 +1,10 @@
-from __future__ import annotations
-
 import ipaddress
 import socket
 import threading
 import time
+import urllib.error
+import urllib.request
+import webbrowser
 from collections import defaultdict
 from urllib.parse import urljoin, urlparse
 
@@ -11,29 +12,6 @@ import requests
 from flask import Flask, render_template_string, request
 
 app = Flask(__name__)
-
-import logging
-
-class _HideDevServerBanner(logging.Filter):
-    """Strip Werkzeug's "development server" warning, keeping the URL line.
-
-    Werkzeug emits the warning and the " * Running on ..." line as a single
-    log record, so the record is rewritten rather than dropped.
-    """
-    def filter(self, record: logging.LogRecord) -> bool:
-        message = record.getMessage()
-        if "development server" not in message:
-            return True
-        kept = "\n".join(
-            line for line in message.splitlines() if "development server" not in line
-        ).strip("\n")
-        if not kept.strip():
-            return False
-        record.msg, record.args = kept, ()
-        return True
-
-logging.getLogger("werkzeug").addFilter(_HideDevServerBanner())
-
 
 TIMEOUT = (5, 8)                 # (connect, read) seconds
 MAX_URL_LENGTH = 2048
@@ -590,7 +568,79 @@ def index():
     return render_template_string(PAGE, target=target, error=error, report=report)
 
 
+# --------------------------------------------------------------------------
+# Launcher: pick a free port, confirm the server answers, then open the browser
+# --------------------------------------------------------------------------
+def _port_is_free(port: int) -> bool:
+    """True if nothing else on this machine is holding the port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def _wait_until_answering(url: str, timeout: float = 20.0):
+    """Poll the URL until it returns a status code, or give up."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=1.5) as response:
+                return response.status
+        except urllib.error.HTTPError as exc:
+            return exc.code
+        except Exception:
+            time.sleep(0.25)
+    return None
+
+
+def main() -> None:
+    port = next(
+        (p for p in (5000, 8000, 8080, 5001, 3000) if _port_is_free(p)), None
+    )
+    if port is None:
+        print("Ports 5000, 8000, 8080, 5001 and 3000 are all in use.")
+        print("Close the other programs, or the old server window, and run again.")
+        return
+    if port != 5000:
+        print(f"Port 5000 is busy, so using {port} instead.")
+
+    url = f"http://127.0.0.1:{port}/"
+
+    from werkzeug.serving import make_server
+
+    server = make_server("127.0.0.1", port, app)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    print("Starting the server ...")
+    status = _wait_until_answering(url)
+    if status is None:
+        print("\nThe server did not answer on localhost.")
+        print("An antivirus web shield or a system proxy is probably blocking it.")
+        print("Turn that off briefly and run this file again.")
+        server.shutdown()
+        return
+
+    print(f"\nServer is up and answering with HTTP {status}.")
+    print(f"OPEN THIS:  {url}")
+    print("\nOpening your browser now. Keep this window open; CTRL+C stops it.\n")
+
+    try:
+        webbrowser.open(url)
+    except Exception:
+        print(f"Copy this into the address bar instead: {url}")
+
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\nStopping server.")
+        server.shutdown()
+
+
 if __name__ == "__main__":
     # debug=True would expose the Werkzeug console; keep it off.
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    main()
 
