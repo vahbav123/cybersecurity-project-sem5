@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import ipaddress
 import socket
 import threading
@@ -17,6 +19,7 @@ TIMEOUT = (5, 8)                 # (connect, read) seconds
 MAX_URL_LENGTH = 2048
 MAX_REDIRECTS = 3
 ALLOWED_PORTS = {None, 80, 443}
+SITE_CHECK_TIMEOUT = 5.0        # seconds to wait for the existence probe
 USER_AGENT = "SecurityMisconfigurationAnalyzer/1.0 (authorized testing only)"
 
 # Simple in-process throttle: per client IP, N scans per window.
@@ -62,6 +65,8 @@ PAGE = """
         .LOW { border-color:#4da3ff; } .INFO { border-color:#7cdb9a; }
         .PASS { border-color:#2e7d5b; }
         .error { color:#ff8a95; }
+        .found { background:#14301f; border-left:5px solid #2e7d5b; padding:10px 14px;
+                 border-radius:5px; color:#9fe3bd; }
         .score { font-size:1.4em; font-weight:bold; }
         small { color:#bdc9da; }
         code { background:#0f1725; padding:1px 5px; border-radius:4px; }
@@ -84,6 +89,9 @@ PAGE = """
     {% if report %}
     <div class="panel">
         <h2>Results for {{ report.url }}</h2>
+        {% if report.site_status %}
+        <p class="found">&#10004; {{ report.site_status }}</p>
+        {% endif %}
         <p>HTTP status: {{ report.status }} &nbsp;|&nbsp;
            <span class="score">Score: {{ report.score }}/100 &nbsp;({{ report.grade }})</span></p>
         {% if report.hops|length > 1 %}
@@ -126,9 +134,13 @@ def _resolve(host: str, timeout: float = 5.0) -> list[str]:
     worker.start()
     worker.join(timeout)
     if worker.is_alive():
-        raise ValueError("DNS lookup timed out.")
+        raise ValueError(
+            f"Please enter a valid URL. Looking up \u201c{host}\u201d took too long."
+        )
     if "error" in box:
-        raise ValueError("Could not resolve the hostname.")
+        raise ValueError(
+            f"Please enter a valid URL. The domain \u201c{host}\u201d does not exist."
+        )
     return list({record[4][0] for record in box.get("records", [])})
 
 
@@ -207,6 +219,66 @@ def validate_target(raw_url: str) -> str:
             )
 
     return parsed.geturl()
+
+
+# --------------------------------------------------------------------------
+# Existence check
+# --------------------------------------------------------------------------
+def check_site(url: str) -> str:
+    """Confirm that the target exists before any analysis is attempted.
+
+    A site is treated as existing when its name resolves and one of its
+    addresses accepts a TCP connection on the port in the URL. Any HTTP
+    status - 200, 403 or even 404 - counts as "the site exists"; only a
+    name that does not resolve, or a port that refuses every connection,
+    means the URL is not usable.
+
+    Returns a short sentence for the results page. Raises ValueError with
+    a message beginning "Please enter a valid URL" when the site is not
+    reachable.
+    """
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+    try:
+        ipaddress.ip_address(host)
+        candidates = [host]
+    except ValueError:
+        try:
+            candidates = _resolve(host)
+        except ValueError:
+            raise ValueError(
+                f"Please enter a valid URL. The domain \u201c{host}\u201d does not exist."
+            )
+        if not candidates:
+            raise ValueError(
+                f"Please enter a valid URL. The domain \u201c{host}\u201d does not exist."
+            )
+
+    refused = False
+    for candidate in candidates:
+        try:
+            address = ipaddress.ip_address(candidate)
+        except ValueError:
+            continue
+        if not _is_public_ip(address):
+            continue        # never probe an address the guard would refuse
+        try:
+            with socket.create_connection((candidate, port), timeout=SITE_CHECK_TIMEOUT):
+                return (f"Site found: {host} answered on port {port}. "
+                        f"Analysis continued below.")
+        except OSError:
+            refused = True
+
+    if refused:
+        raise ValueError(
+            f"Please enter a valid URL. {host} exists but nothing is listening on "
+            f"port {port}."
+        )
+    raise ValueError(
+        f"Please enter a valid URL. {host} does not resolve to a public address."
+    )
 
 
 # --------------------------------------------------------------------------
@@ -557,8 +629,11 @@ def index():
             error = "Too many scans from this address. Wait a minute and retry."
         else:
             try:
-                status, headers, cookies, hops, _ = fetch(target)
+                validated = validate_target(target)
+                site_status = check_site(validated)
+                status, headers, cookies, hops, _ = fetch(validated)
                 report = analyze(hops[-1], status, headers, cookies, hops)
+                report["site_status"] = site_status
             except ValueError as exc:
                 error = str(exc)
             except Exception:  # never leak a traceback to the browser
